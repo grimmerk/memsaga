@@ -3128,6 +3128,54 @@ fn a_file_the_transcript_names_counts_as_used_by_the_session() {
 }
 
 #[test]
+fn the_notice_names_exactly_the_changed_files_the_transcript_names() {
+    let fx = fixture("turn", "");
+    run(&fx, &["init", "--no-backfill"]);
+    let (_origin, other) = with_origin(&fx);
+    let home = fx.claude.parent().unwrap();
+    let memory = fx.claude.join("projects/-h-git-a/memory");
+    // One by its full path, one the way a shell command writes it, and two
+    // that are not named: one beside them, one whose name goes on.
+    for name in ["full.md", "tilde.md", "unnamed.md", "full.md.old.md"] {
+        push_from_other(
+            &other,
+            &format!("claude/memory/-h-git-a/{name}"),
+            Some("from elsewhere\n"),
+        );
+    }
+    let transcript = home.join("s9.jsonl");
+    write(
+        &transcript,
+        &format!(
+            "{{\"text\":\"cat {}\"}}\n{{\"text\":\"cat ~/.claude/projects/-h-git-a/memory/tilde.md\"}}\n",
+            memory.join("full.md").display()
+        ),
+    );
+    run(&fx, &["pull", "--check", "--max-age", "0"]);
+    let extra = format!(
+        ",\"prompt\":\"go on\",\"transcript_path\":\"{}\"",
+        transcript.display()
+    );
+    let out = cmd(&fx)
+        .env("HOME", home)
+        .arg("hook")
+        .write_stdin(hook_json("UserPromptSubmit", "s9", &extra))
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let notice = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let named: Vec<&str> = notice
+        .split("memsaga: ")
+        .filter_map(|part| part.split(" was changed elsewhere").next())
+        .filter_map(|path| path.rsplit('/').next())
+        .filter(|name| name.ends_with(".md"))
+        .collect();
+    assert_eq!(named, ["full.md", "tilde.md"], "{notice}");
+}
+
+#[test]
 fn a_write_rechecks_an_answer_a_read_still_trusts() {
     let fx = fixture("turn", "");
     run(&fx, &["init", "--no-backfill"]);

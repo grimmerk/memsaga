@@ -1868,29 +1868,72 @@ fn named_in_transcript(cfg: &Config, transcript: &Path, rels: &[String]) -> BTre
     if rels.is_empty() {
         return out;
     }
-    let Ok(text) = std::fs::read(transcript) else {
+    let Ok(text) = std::fs::File::open(transcript) else {
         return out;
     };
     let home = dirs::home_dir().map(|h| h.display().to_string());
+    // Each way a file can be named, and the file it stands for.
+    let mut needles = Vec::new();
+    let mut owners = Vec::new();
     for rel in rels {
         let Some(t) = live_target(cfg, rel) else {
             continue;
         };
         let abs = t.live().display().to_string();
-        let mut needles = vec![abs.clone()];
         if let Some(h) = &home {
             if let Some(rest) = abs.strip_prefix(h.as_str()) {
                 needles.push(format!("~{rest}"));
+                owners.push(rel);
             }
         }
-        if needles
-            .iter()
-            .any(|n| text.windows(n.len()).any(|w| w == n.as_bytes()))
-        {
+        needles.push(abs);
+        owners.push(rel);
+    }
+    if needles.is_empty() {
+        return out;
+    }
+    for (rel, found) in owners
+        .into_iter()
+        .zip(occurring(text, &needles, SCAN_BLOCK))
+    {
+        if found {
             out.insert(rel.clone());
         }
     }
     out
+}
+
+/// How much of a transcript `occurring` holds in memory at a time.
+const SCAN_BLOCK: usize = 1 << 20;
+
+/// For each needle, whether `text` contains it. One pass for all of them: a
+/// transcript grows past 100 MB, and a pass per name took the prompt hook over
+/// its 30 s limit when another machine had changed about a hundred files.
+fn occurring(mut text: impl std::io::Read, needles: &[String], block: usize) -> Vec<bool> {
+    let mut found = vec![false; needles.len()];
+    let Ok(search) = aho_corasick::AhoCorasick::new(needles) else {
+        return found; // only beyond 2^31 states, gigabytes of names
+    };
+    // A needle that lies across two blocks: the end of the one before, one
+    // byte short of the longest needle, stays in front of the next.
+    let keep = needles.iter().map(String::len).max().unwrap_or(1).max(1) - 1;
+    let mut buf = vec![0; keep + block];
+    let mut kept = 0;
+    loop {
+        let end = match text.read(&mut buf[kept..]) {
+            Ok(0) => break,
+            Ok(n) => kept + n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        // Overlapping: a name inside another, or sharing its end, counts too.
+        for m in search.find_overlapping_iter(&buf[..end]) {
+            found[m.pattern().as_usize()] = true;
+        }
+        kept = keep.min(end);
+        buf.copy_within(end - kept..end, 0);
+    }
+    found
 }
 
 fn changed_files(s: &Settled) -> Vec<String> {
@@ -2030,8 +2073,59 @@ fn checked_tool(
 
 #[cfg(test)]
 mod tests {
-    use super::{github_slug, hash_many, hash_of};
+    use super::{github_slug, hash_many, hash_of, occurring};
     use crate::git::Git;
+
+    /// Gives out at most `step` bytes per read, as a pipe or a file may.
+    struct Slowly<'a>(&'a [u8], usize);
+
+    impl std::io::Read for Slowly<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.1.min(buf.len()).min(self.0.len());
+            buf[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn occurring_finds_what_a_search_for_each_name_finds() {
+        // Few letters, so that names often contain, begin or end each other
+        // and overlap in the text; tiny blocks and reads, so that they often
+        // lie across an edge.
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let (mut hits, mut misses) = (0, 0);
+        for case in 0..20_000 {
+            let mut word = |longest: usize| -> String {
+                let len = 1 + below(longest);
+                (0..len).map(|_| ['a', 'b', '/'][below(3)]).collect()
+            };
+            let text = word(40);
+            let needles: Vec<String> = (0..1 + case % 7).map(|_| word(9)).collect();
+            let want: Vec<bool> = needles
+                .iter()
+                .map(|n| text.as_bytes().windows(n.len()).any(|w| w == n.as_bytes()))
+                .collect();
+            let (block, step) = (1 + below(12), 1 + below(12));
+            let got = occurring(Slowly(text.as_bytes(), step), &needles, block);
+            assert_eq!(
+                got, want,
+                "{needles:?} in {text:?}, block {block}, step {step}"
+            );
+            hits += want.iter().filter(|w| **w).count();
+            misses += want.iter().filter(|w| !**w).count();
+        }
+        assert!(
+            hits > 1_000 && misses > 1_000,
+            "{hits} hits, {misses} misses"
+        );
+    }
 
     #[test]
     fn hash_many_never_hashes_another_file_for_a_path_git_would_read_differently() {
