@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/memsaga-core", "crates/memsaga"]
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/grimmerk/memsaga"
@@ -14,7 +14,7 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 # Published together; keep the version equal to workspace.package.version.
-memsaga-core = { path = "crates/memsaga-core", version = "0.1.6" }
+memsaga-core = { path = "crates/memsaga-core", version = "0.1.7" }
 aho-corasick = "1"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
