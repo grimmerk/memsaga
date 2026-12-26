@@ -424,6 +424,7 @@ dependencies = [
 name = "memsaga-core"
 version = "0.1.6"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "chrono",
  "dirs",
